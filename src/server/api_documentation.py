@@ -651,11 +651,77 @@ API_DOCUMENTATION = {
                 "schema": {
                     "type": "object",
                     "properties": {
-                        "message": {"type": "string", "description": "User message content"},
-                        "thread_id": {"type": "string", "description": "Thread ID for conversation context"}
+                        "message": {
+                            "type": "string",
+                            "description": "User message content. May be an empty string when an "
+                                           "`audio` attachment is supplied, because the "
+                                           "transcription becomes the user message."
+                        },
+                        "thread_id": {
+                            "type": "string",
+                            "description": "Thread ID for conversation context"
+                        },
+                        "image": {
+                            "type": "object",
+                            "description": "Optional image attachment. See the top-level "
+                                           "`attachments` section.",
+                            "properties": {
+                                "filename": {"type": "string", "example": "photo.png"},
+                                "mime_type": {"type": "string", "example": "image/png"},
+                                "data": {
+                                    "type": "string",
+                                    "description": "Raw base64 bytes. Do NOT include a "
+                                                   "`data:image/png;base64,` prefix."
+                                }
+                            },
+                            "required": ["data"]
+                        },
+                        "document": {
+                            "type": "object",
+                            "description": "Optional document attachment (PDF, TXT, MD, DOC, DOCX, "
+                                           "code, CSV, JSON, ...). Converted to page images "
+                                           "server-side. See `attachments.document`.",
+                            "properties": {
+                                "filename": {"type": "string", "example": "q3-report.pdf"},
+                                "mime_type": {"type": "string", "example": "application/pdf"},
+                                "data": {
+                                    "type": "string",
+                                    "description": "Raw base64 bytes of the whole file."
+                                }
+                            },
+                            "required": ["data"]
+                        },
+                        "audio": {
+                            "type": "object",
+                            "description": "Optional audio attachment. Transcribed with "
+                                           "faster-whisper and the transcript REPLACES `message`. "
+                                           "See `attachments.audio`.",
+                            "properties": {
+                                "filename": {"type": "string", "example": "recording.webm"},
+                                "mime_type": {
+                                    "type": "string",
+                                    "example": "audio/webm;codecs=opus"
+                                },
+                                "data": {
+                                    "type": "string",
+                                    "description": "Base64 audio bytes. A `data:<mime>;base64,` "
+                                                   "prefix is tolerated and stripped. Any format "
+                                                   "ffmpeg can decode (webm/opus, wav, mp3, "
+                                                   "ogg, m4a) works."
+                                }
+                            },
+                            "required": ["data"]
+                        }
                     },
                     "required": ["message"]
-                }
+                },
+                "client_notes": [
+                    "Capture microphone audio client-side (MediaRecorder) and base64-encode the blob.",
+                    "Prefer PNG or JPEG for `image`; every page of a `document` becomes one image.",
+                    "Keep uploads reasonably small - each converted document page is sent to the "
+                    "model as a separate image and consumes vision tokens.",
+                    "Send one JSON text frame per turn; do not split the base64 across frames."
+                ]
             },
             "response_format": {
                 "type": "JSON",
@@ -682,6 +748,33 @@ API_DOCUMENTATION = {
                 "send": {
                     "message": "What is the weather like today?",
                     "thread_id": "thread_abc123_1640995200000"
+                },
+                "send_with_image": {
+                    "message": "What is in this picture?",
+                    "thread_id": "thread_abc123_1640995200000",
+                    "image": {
+                        "filename": "photo.png",
+                        "mime_type": "image/png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAA...<base64, no data: prefix>"
+                    }
+                },
+                "send_with_document": {
+                    "message": "Summarize this report and list the action items.",
+                    "thread_id": "thread_abc123_1640995200000",
+                    "document": {
+                        "filename": "q3-report.pdf",
+                        "mime_type": "application/pdf",
+                        "data": "JVBERi0xLjQKJcOkw7zDtsOf...<base64, no data: prefix>"
+                    }
+                },
+                "send_with_audio": {
+                    "message": "",
+                    "thread_id": "thread_abc123_1640995200000",
+                    "audio": {
+                        "filename": "recording.webm",
+                        "mime_type": "audio/webm;codecs=opus",
+                        "data": "GkXfo59ChAAAAV...<base64, no data: prefix>"
+                    }
                 },
                 "receive": [
                     {
@@ -742,6 +835,124 @@ API_DOCUMENTATION = {
                     }
                 ]
             }
+        }
+    },
+    "attachments": {
+        "description": "Images, documents and audio are all sent as extra top-level keys on the "
+                       "same WebSocket JSON frame as `message` and `thread_id`. Each one is an "
+                       "object shaped `{filename, mime_type, data}` where `data` is base64 of the "
+                       "raw file bytes (no `data:` URI prefix). Only one attachment type per frame "
+                       "is applied: audio is transcribed first, then either `image` or `document` "
+                       "is attached to the message.",
+        "common_envelope": {
+            "filename": "Original file name (optional but recommended; drives document type detection).",
+            "mime_type": "MIME type of the file (optional; also used for document type detection).",
+            "data": "Base64-encoded raw bytes of the entire file. No data-URI prefix."
+        },
+        "image": {
+            "frame_key": "image",
+            "description": "A single image (photo, diagram, screenshot). Sent to the model as one "
+                           "`image_url` content block alongside the text message. The declared "
+                           "`mime_type` is not used - the server always wraps it as "
+                           "`data:image/png;base64,<data>`, so PNG and JPEG bytes both work.",
+            "server_flow": [
+                "WebSocket frame read; `image.data` is taken as base64.",
+                "prompt_func builds HumanMessage content: [image_url(data:image/png;base64,...), text]."
+            ],
+            "request": {
+                "type": "WebSocket text frame",
+                "body": {
+                    "message": "What is in this picture?",
+                    "thread_id": "thread_abc123_1640995200000",
+                    "image": {
+                        "filename": "photo.png",
+                        "mime_type": "image/png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAA...<base64, no data: prefix>"
+                    }
+                }
+            },
+            "resulting_human_message_content": [
+                {"type": "image_url", "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA..."},
+                {"type": "text", "text": "What is in this picture?"}
+            ],
+            "javascript_client_example": "const buf = await file.arrayBuffer();\nconst b64 = btoa(String.fromCharCode(...new Uint8Array(buf)));\nws.send(JSON.stringify({ thread_id, message, image: { filename: file.name, mime_type: file.type, data: b64 } }));"
+        },
+        "document": {
+            "frame_key": "document",
+            "description": "A multi-page document (PDF, TXT, MD, DOC, DOCX, code, CSV, JSON, HTML, "
+                           "YAML, ...). The server rasterises it to one PNG per page and sends every "
+                           "page as a separate `image_url` block, so a 4-page PDF becomes four images "
+                           "plus the text prompt.",
+            "dispatch_rules": {
+                "application/pdf or *.pdf": "pdf_to_images() - PyMuPDF rasterises each page at 2x zoom, "
+                                            "then overlays 'Page N of M' and the filename.",
+                "text/* MIME or known text extension": "text_to_images() - text is decoded and laid out on "
+                                                       "A4-sized PNG pages with a filename header and page footer."
+            },
+            "supported_extensions": [".pdf", ".txt", ".md", ".markdown", ".rst", ".log", ".csv", ".tsv",
+                                     ".json", ".xml", ".html", ".htm", ".yml", ".yaml", ".ini", ".cfg",
+                                     ".py", ".js", ".ts", ".java", ".c", ".cpp", ".h", ".cs", ".go",
+                                     ".rs", ".sh", ".bat", ".ps1", ".sql", ".doc", ".docx"],
+            "server_flow": [
+                "Document is decoded from base64 and dispatched by MIME type / extension.",
+                "PDF -> pdf_to_images(); everything else -> text_to_images().",
+                "Returns [{page: 1, image: '<base64 png>'}, ...].",
+                "prompt_func adds one image_url block per page, followed by the text block."
+            ],
+            "request": {
+                "type": "WebSocket text frame",
+                "body": {
+                    "message": "Summarize this report and list the action items.",
+                    "thread_id": "thread_abc123_1640995200000",
+                    "document": {
+                        "filename": "q3-report.pdf",
+                        "mime_type": "application/pdf",
+                        "data": "JVBERi0xLjQKJcOkw7zDtsOf...<base64, no data: prefix>"
+                    }
+                }
+            },
+            "resulting_human_message_content": [
+                {"type": "image_url", "image_url": "data:image/png;base64,<page 1 png>"},
+                {"type": "image_url", "image_url": "data:image/png;base64,<page 2 png>"},
+                {"type": "text", "text": "Summarize this report and list the action items."}
+            ],
+            "rendering_tip": "Because each page is an image, long documents cost vision tokens per "
+                             "page. Pre-trim large PDFs or send only the pages you need."
+        },
+        "audio": {
+            "frame_key": "audio",
+            "description": "A voice recording. The server transcribes it locally with "
+                           "faster-whisper and the transcript REPLACES the `message` text - so "
+                           "`message` may be an empty string (or omitted) when sending audio.",
+            "server_flow": [
+                "Base64 audio is decoded (an optional `data:<mime>;base64,` prefix is stripped).",
+                "audio_to_text() transcribes via faster-whisper (model from WHISPER_MODEL, default 'base').",
+                "The transcript becomes the user message; the workflow runs exactly as for typed text."
+            ],
+            "accepted_formats": "Any container/codec faster-whisper's decoder can read after writing to a "
+                                "temp file - e.g. webm/opus (MediaRecorder default), wav, mp3, ogg, m4a.",
+            "notes": [
+                "Audio takes precedence over `message`: any text in `message` is overwritten.",
+                "Transcription failures are logged and the original `message` is used instead."
+            ],
+            "request": {
+                "type": "WebSocket text frame",
+                "body": {
+                    "message": "",
+                    "thread_id": "thread_abc123_1640995200000",
+                    "audio": {
+                        "filename": "recording.webm",
+                        "mime_type": "audio/webm;codecs=opus",
+                        "data": "GkXfo59ChAAAAV...<base64, no data: prefix>"
+                    }
+                }
+            },
+            "javascript_client_example": "const rec = new MediaRecorder(stream);\nconst chunks = [];\nrec.ondataavailable = e => chunks.push(e.data);\nrec.onstop = async () => {\n  const blob = new Blob(chunks, { type: 'audio/webm' });\n  const buf = await blob.arrayBuffer();\n  const b64 = btoa(String.fromCharCode(...new Uint8Array(buf)));\n  ws.send(JSON.stringify({ thread_id, message: '', audio: { filename: 'recording.webm', mime_type: blob.type, data: b64 } }));\n};\nrec.start();"
+        },
+        "response_direction": {
+            "description": "Attachments are inbound only. The server never returns user-uploaded "
+                           "audio or documents; the only outbound image is the `screenshot` tool "
+                           "result, which arrives as an `image_url` block in a `tool_messages` entry."
         }
     },
     "tool_responses": {
@@ -807,7 +1018,10 @@ API_DOCUMENTATION = {
             "Message history viewing",
             "Thread creation and deletion",
             "Token usage tracking",
-            "Auto-reconnection handling"
+            "Auto-reconnection handling",
+            "Image attachments (sent as an `image` object on the message frame)",
+            "Document attachments - PDF/TXT/MD/DOC/DOCX converted to page images (`document` object)",
+            "Voice input - audio transcribed with faster-whisper (`audio` object)"
         ],
         "ui_components": {
             "thread_selector": "Dropdown to select existing threads or create new ones",
