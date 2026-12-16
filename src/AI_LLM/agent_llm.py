@@ -8,7 +8,7 @@ from AI_STRUCT_OUT.task_completion import TaskCompletion
 
 class MyLLM:
     """Custom LLM wrapper that provides access to both base LLM and LLM with tools."""
-    def __init__(self,temperature,tools,model="deepseek-v4.1-flash:1017-cloud") -> None:
+    def __init__(self,temperature,tools,model="deepseek-v4.1-flash:1214-cloud") -> None:
         """
         Initializes the MyLLM instance with the given temperature and tools.
 
