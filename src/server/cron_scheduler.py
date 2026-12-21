@@ -138,7 +138,7 @@ class CronScheduler:
         """
         try:
             print(f"🧹 Resetting thread {thread_id} for cron {name!r}")
-            await clear_thread_checkpoints(thread_id)
+            clear_thread_checkpoints(thread_id)
             print(f"🧹 Thread {thread_id} reset for cron {name!r}")
         except asyncio.CancelledError:
             raise

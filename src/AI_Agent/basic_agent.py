@@ -480,7 +480,7 @@ async def delete_thread(thread_id, owner: str | None = None):
         print(f"Error in delete_thread: {e}")
 
 
-async def clear_thread_checkpoints(thread_id: str) -> None:
+def clear_thread_checkpoints(thread_id: str) -> None:
     """Delete checkpoint state for a thread but keep its `threads` row.
 
     Used by cron resets so owner/soul metadata survives every occurrence.
@@ -489,7 +489,7 @@ async def clear_thread_checkpoints(thread_id: str) -> None:
     if not connection_string:
         raise ValueError("POSTGRES_CONNECTION_STRING environment variable not set")
 
-    async with AsyncPostgresSaver.from_conn_string(connection_string) as checkpointer:
+    with PostgresSaver.from_conn_string(connection_string) as checkpointer:
         try:
             checkpointer.delete_thread(thread_id)
         except Exception as e:
