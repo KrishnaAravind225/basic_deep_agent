@@ -459,7 +459,7 @@ async def delete_thread(thread_id, owner: str | None = None):
     try:
         async with AsyncPostgresSaver.from_conn_string(connection_string) as checkpointer:  
             try:
-                checkpointer.delete_thread(thread_id)
+                await checkpointer.delete_thread(thread_id)
             except Exception as e:
                 print(f"Error deleting checkpointer thread: {e}")
                 return
@@ -491,7 +491,7 @@ async def clear_thread_checkpoints(thread_id: str) -> None:
 
     async with AsyncPostgresSaver.from_conn_string(connection_string) as checkpointer:
         try:
-            checkpointer.delete_thread(thread_id)
+            await checkpointer.delete_thread(thread_id)
         except Exception as e:
             print(f"Error clearing checkpointer thread {thread_id}: {e}")
         
