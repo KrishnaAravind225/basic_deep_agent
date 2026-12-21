@@ -236,9 +236,18 @@ def create_research_brief_workflow():
     
     return graph
 
-async def invoke_workflow_stream(thread_id, message):
+async def invoke_workflow_stream(
+    thread_id, message, owner: str | None = None, user_email: str | None = None
+):
     """
     Async generator that yields chunks from the workflow
+
+    Args:
+        thread_id: Conversation thread to run on.
+        message: Initial messages for this turn.
+        owner: Username owning the thread. Claims an unowned thread row on first
+            use; a different existing owner is rejected inside `create_thread`.
+        user_email: Signed-in user's email, forwarded to tools (calendar).
     """
     # Create the workflow graph
     workflow = StateGraph(state_schema=State)
@@ -271,7 +280,10 @@ async def invoke_workflow_stream(thread_id, message):
             return
         
         try:
-            await create_thread(thread_id)
+            await create_thread(thread_id, owner=owner)
+        except ThreadOwnershipError as e:
+            print(f"Thread ownership rejected: {e}")
+            raise
         except Exception as e:
             print(f"Error creating thread: {e}")
             # Checkpointer might have done its job, so clean it up
@@ -286,11 +298,11 @@ async def invoke_workflow_stream(thread_id, message):
         
         config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 10000}
         
-        async for chunk in graph.astream({"messages": message,"current_date": get_current_date(), "skills_description": skills, "soul": soul},stream_mode="updates", config=config ):
+        async for chunk in graph.astream({"messages": message,"current_date": get_current_date(), "skills_description": skills, "soul": soul, "user_email": user_email},stream_mode="updates", config=config ):
             yield chunk
 
 
-async def invoke_workflow(prompt: str, thread_id: str = "default"):
+async def invoke_workflow(prompt: str, thread_id: str = "default", user_email: str | None = None):
     """
     Invoke the workflow with a prompt and return the full output.
     """
@@ -301,7 +313,7 @@ async def invoke_workflow(prompt: str, thread_id: str = "default"):
     soul = await get_thread_soul(thread_id)
    
     output = graph.invoke(
-       {"messages": prompt,"current_date": get_current_date(), "skills_description": skills, "soul": soul},
+       {"messages": prompt,"current_date": get_current_date(), "skills_description": skills, "soul": soul, "user_email": user_email},
         config=config
     )
     if output and 'messages' in output:
@@ -337,18 +349,115 @@ async def get_skills_description() -> str:
         return "Skills: unable to fetch"
 
             
-async def delete_thread(thread_id):
+THREAD_TABLE = "threads"
+
+
+class ThreadOwnershipError(Exception):
+    """Raised when a thread belongs to a different user than the caller."""
+
+
+async def ensure_threads_table() -> None:
+    """Create the threads table and apply the ownership migration in place.
+
+    Runs at server startup so a reboot needs no manual migration. Legacy rows
+    created before ownership existed are assigned to `bkbest21` (overridable
+    through the `THREAD_OWNER_BACKFILL` env var), which is the single account
+    that existed before user segregation.
+    """
+    connection_string = os.getenv("POSTGRES_CONNECTION_STRING")
+    if not connection_string:
+        raise ValueError("POSTGRES_CONNECTION_STRING environment variable not set")
+
+    backfill_owner = os.getenv("THREAD_OWNER_BACKFILL", "bkbest21")
+
+    conn = await asyncpg.connect(connection_string)
+    try:
+        await conn.execute(f'''
+            CREATE TABLE IF NOT EXISTS {THREAD_TABLE} (
+                thread_id VARCHAR(255) PRIMARY KEY,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                soul TEXT,
+                owner VARCHAR(255)
+            )
+        ''')
+        await conn.execute(
+            f'ALTER TABLE {THREAD_TABLE} ADD COLUMN IF NOT EXISTS soul TEXT'
+        )
+        await conn.execute(
+            f'ALTER TABLE {THREAD_TABLE} ADD COLUMN IF NOT EXISTS owner VARCHAR(255)'
+        )
+        await conn.execute(
+            f'UPDATE {THREAD_TABLE} SET owner = $1 WHERE owner IS NULL',
+            backfill_owner,
+        )
+    finally:
+        await conn.close()
+
+
+async def get_user_email(username: str) -> str | None:
+    """Return the email stored for `username`, or None when unknown."""
+    connection_string = os.getenv("POSTGRES_CONNECTION_STRING")
+    if not connection_string or not username:
+        return None
+
+    conn = await asyncpg.connect(connection_string)
+    try:
+        row = await conn.fetchrow(
+            "SELECT email FROM users WHERE username = $1",
+            username,
+        )
+        return row["email"] if row else None
+    finally:
+        await conn.close()
+
+
+async def get_thread_owner(thread_id: str) -> str | None:
+    """Return the username owning `thread_id`, or None when the thread is unknown."""
+    connection_string = os.getenv("POSTGRES_CONNECTION_STRING")
+    if not connection_string:
+        raise ValueError("POSTGRES_CONNECTION_STRING environment variable not set")
+
+    conn = await asyncpg.connect(connection_string)
+    try:
+        row = await conn.fetchrow(
+            f'SELECT owner FROM {THREAD_TABLE} WHERE thread_id = $1',
+            thread_id,
+        )
+        return row["owner"] if row else None
+    finally:
+        await conn.close()
+
+
+async def assert_thread_owner(thread_id: str, username: str) -> bool:
+    """Return True when `username` owns `thread_id`, False otherwise.
+
+    A missing thread row also returns False: callers should treat unknown and
+    foreign threads identically (404) so they do not leak existence.
+    """
+    owner = await get_thread_owner(thread_id)
+    return owner == username
+
+
+async def delete_thread(thread_id, owner: str | None = None):
     """
     delete all checkpoints for a thread and remove from threads table
+
+    When `owner` is supplied the thread must belong to that user; the delete is
+    skipped otherwise. Internal callers (cron cleanup) pass no owner.
     """
 
     connection_string = os.getenv("POSTGRES_CONNECTION_STRING")
     
     if not connection_string:
         raise ValueError("POSTGRES_CONNECTION_STRING environment variable not set")
+
+    if owner is not None and not await assert_thread_owner(thread_id, owner):
+        raise ThreadOwnershipError(
+            f"Thread {thread_id} is not owned by {owner}"
+        )
     
     try:
-        with PostgresSaver.from_conn_string(connection_string) as checkpointer:  
+        async with AsyncPostgresSaver.from_conn_string(connection_string) as checkpointer:  
             try:
                 checkpointer.delete_thread(thread_id)
             except Exception as e:
@@ -359,7 +468,9 @@ async def delete_thread(thread_id):
         try:
             conn = await asyncpg.connect(connection_string)
             try:
-                await conn.execute('DELETE FROM threads WHERE thread_id = $1', thread_id)
+                await conn.execute(
+                    f'DELETE FROM {THREAD_TABLE} WHERE thread_id = $1', thread_id
+                )
             finally:
                 await conn.close()
         except Exception as e:
@@ -367,11 +478,32 @@ async def delete_thread(thread_id):
             
     except Exception as e:
         print(f"Error in delete_thread: {e}")
+
+
+async def clear_thread_checkpoints(thread_id: str) -> None:
+    """Delete checkpoint state for a thread but keep its `threads` row.
+
+    Used by cron resets so owner/soul metadata survives every occurrence.
+    """
+    connection_string = os.getenv("POSTGRES_CONNECTION_STRING")
+    if not connection_string:
+        raise ValueError("POSTGRES_CONNECTION_STRING environment variable not set")
+
+    async with AsyncPostgresSaver.from_conn_string(connection_string) as checkpointer:
+        try:
+            checkpointer.delete_thread(thread_id)
+        except Exception as e:
+            print(f"Error clearing checkpointer thread {thread_id}: {e}")
         
         
-async def create_thread(thread_id, soul: str = None):
+async def create_thread(thread_id, soul: str = None, owner: str | None = None):
     """
     create a new thread by inserting thread_id into threads table
+
+    `owner` is the username that owns the thread. When the row already exists
+    the owner is set only if it was previously NULL; a conflicting non-NULL
+    owner raises `ThreadOwnershipError` so one user cannot claim another's
+    thread.
     """
     connection_string = os.getenv("POSTGRES_CONNECTION_STRING")
     
@@ -383,49 +515,70 @@ async def create_thread(thread_id, soul: str = None):
         conn = await asyncpg.connect(connection_string)
         
         try:
-            # Create threads table if it doesn't exist (with soul column)
-            await conn.execute('''
-                CREATE TABLE IF NOT EXISTS threads (
+            # Create threads table if it doesn't exist (with soul + owner)
+            await conn.execute(f'''
+                CREATE TABLE IF NOT EXISTS {THREAD_TABLE} (
                     thread_id VARCHAR(255) PRIMARY KEY,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    soul TEXT
+                    soul TEXT,
+                    owner VARCHAR(255)
                 )
             ''')
             
-            # Add soul column if it doesn't exist (for existing tables)
+            # Add columns if they don't exist (for existing tables)
             try:
-                await conn.execute('''
-                    ALTER TABLE threads ADD COLUMN IF NOT EXISTS soul TEXT
+                await conn.execute(f'''
+                    ALTER TABLE {THREAD_TABLE} ADD COLUMN IF NOT EXISTS soul TEXT
+                ''')
+                await conn.execute(f'''
+                    ALTER TABLE {THREAD_TABLE} ADD COLUMN IF NOT EXISTS owner VARCHAR(255)
                 ''')
             except Exception:
-                pass  # Column might already exist
+                pass  # Columns might already exist
+
+            existing = await conn.fetchrow(
+                f'SELECT owner FROM {THREAD_TABLE} WHERE thread_id = $1',
+                thread_id,
+            )
+            if existing is not None and owner is not None:
+                stored_owner = existing["owner"]
+                if stored_owner is not None and stored_owner != owner:
+                    raise ThreadOwnershipError(
+                        f"Thread {thread_id} belongs to {stored_owner}"
+                    )
             
-            # Insert the thread_id with soul
-            # If thread exists and soul is not None, update soul; otherwise keep existing soul
+            # Insert the thread_id with soul/owner.
+            # On conflict: update soul when provided, and set owner only when
+            # the stored owner is still NULL.
             if soul is not None:
-                # Update if exists, insert if not
                 await conn.execute(
-                    '''INSERT INTO threads (thread_id, soul) VALUES ($1, $2) 
-                       ON CONFLICT (thread_id) DO UPDATE SET soul = $2''',
-                    thread_id, soul
+                    f'''INSERT INTO {THREAD_TABLE} (thread_id, soul, owner)
+                        VALUES ($1, $2, $3)
+                        ON CONFLICT (thread_id) DO UPDATE SET
+                            soul = $2,
+                            owner = COALESCE({THREAD_TABLE}.owner, EXCLUDED.owner)''',
+                    thread_id, soul, owner
                 )
             else:
-                # Only insert if not exists, do nothing if exists
                 await conn.execute(
-                    '''INSERT INTO threads (thread_id, soul) VALUES ($1, $2) 
-                       ON CONFLICT (thread_id) DO NOTHING''',
-                    thread_id, soul
+                    f'''INSERT INTO {THREAD_TABLE} (thread_id, soul, owner)
+                        VALUES ($1, $2, $3)
+                        ON CONFLICT (thread_id) DO UPDATE SET
+                            owner = COALESCE({THREAD_TABLE}.owner, EXCLUDED.owner)''',
+                    thread_id, soul, owner
                 )
             
         finally:
             await conn.close()
             
+    except ThreadOwnershipError:
+        raise
     except Exception as e:
         raise Exception(f"Failed to create thread: {str(e)}")
 
-async def get_threads():
+async def get_threads(owner: str | None = None):
     """
-    Get all distinct thread IDs from the database
+    Get thread IDs, optionally restricted to a single owning user.
     """
     connection_string = os.getenv("POSTGRES_CONNECTION_STRING")
     
@@ -435,15 +588,26 @@ async def get_threads():
     try:
         conn = await asyncpg.connect(connection_string)
         try:
-            # Query distinct thread_ids from the threads table (including soul)
-            rows = await conn.fetch('SELECT thread_id, created_at, soul FROM threads ORDER BY created_at DESC')
+            if owner is not None:
+                rows = await conn.fetch(
+                    f'SELECT thread_id, created_at, soul, owner FROM {THREAD_TABLE} '
+                    'WHERE owner = $1 ORDER BY created_at DESC',
+                    owner,
+                )
+            else:
+                # Query distinct thread_ids from the threads table (including soul)
+                rows = await conn.fetch(
+                    f'SELECT thread_id, created_at, soul, owner FROM {THREAD_TABLE} '
+                    'ORDER BY created_at DESC'
+                )
             
             threads = []
             for row in rows:
                 threads.append({
                     "thread_id": row['thread_id'],
                     "created_at": row['created_at'].isoformat() if row['created_at'] else None,
-                    "soul": row['soul']
+                    "soul": row['soul'],
+                    "owner": row['owner'],
                 })
             
             return {"threads": threads, "count": len(threads)}
@@ -502,6 +666,11 @@ def _to_iso_z(value) -> str:
 
 def _cron_row_to_dict(row) -> dict:
     """Map a crons table row to the public cron payload."""
+    try:
+        owner = row["owner"]
+    except (KeyError, IndexError):
+        # Rows returned by older query paths / test stubs may omit `owner`.
+        owner = None
     return {
         "cron_id": row["cron_id"],
         "name": row["name"],
@@ -509,6 +678,7 @@ def _cron_row_to_dict(row) -> dict:
         "prompt": row["prompt"],
         "schedule": row["schedule"],
         "is_active": row["is_active"],
+        "owner": owner,
         "created_at": _to_iso_z(row["created_at"]),
         "next_run_at": _to_iso_z(row["next_run_at"]),
         "last_run_at": _to_iso_z(row["last_run_at"]),
@@ -516,7 +686,7 @@ def _cron_row_to_dict(row) -> dict:
 
 
 async def ensure_crons_table(conn) -> None:
-    """Create the crons table if it does not already exist."""
+    """Create the crons table and apply in-place migrations."""
     await conn.execute(
         f'''
         CREATE TABLE IF NOT EXISTS {CRON_TABLE} (
@@ -528,13 +698,22 @@ async def ensure_crons_table(conn) -> None:
             is_active   BOOLEAN NOT NULL DEFAULT TRUE,
             created_at  TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
             next_run_at TIMESTAMPTZ,
-            last_run_at TIMESTAMPTZ
+            last_run_at TIMESTAMPTZ,
+            owner       VARCHAR(255)
         )
         '''
     )
     # Upgrade older databases in place so a reboot needs no manual migration.
     await conn.execute(
         f'ALTER TABLE {CRON_TABLE} ADD COLUMN IF NOT EXISTS last_run_at TIMESTAMPTZ'
+    )
+    await conn.execute(
+        f'ALTER TABLE {CRON_TABLE} ADD COLUMN IF NOT EXISTS owner VARCHAR(255)'
+    )
+    backfill_owner = os.getenv("THREAD_OWNER_BACKFILL", "bkbest21")
+    await conn.execute(
+        f'UPDATE {CRON_TABLE} SET owner = $1 WHERE owner IS NULL',
+        backfill_owner,
     )
 
 
@@ -544,6 +723,7 @@ async def save_cron(
     schedule: str,
     thread_id: str,
     is_active: bool = True,
+    owner: str | None = None,
 ) -> dict:
     """
     Create (or update) a cron job and return the stored record.
@@ -555,6 +735,8 @@ async def save_cron(
         thread_id: Thread supplied by the UI (required). It is also used as the
             cron_id, so the cron and its thread always stay aligned.
         is_active: Whether the cron should be scheduled.
+        owner: Username that owns the cron. When the name already belongs to a
+            different owner, `ThreadOwnershipError` is raised.
 
     Returns:
         dict: The saved cron, including cron_id, thread_id and next_run_at.
@@ -587,30 +769,37 @@ async def save_cron(
 
         # Upsert on name so re-saving a cron keeps its cron_id stable.
         existing = await conn.fetchrow(
-            f'SELECT cron_id FROM {CRON_TABLE} WHERE name = $1',
+            f'SELECT cron_id, owner FROM {CRON_TABLE} WHERE name = $1',
             name
         )
+        if existing is not None and owner is not None:
+            stored_owner = existing["owner"]
+            if stored_owner is not None and stored_owner != owner:
+                raise ThreadOwnershipError(
+                    f"Cron {name!r} belongs to {stored_owner}"
+                )
         cron_id = existing["cron_id"] if existing else thread_id
 
         row = await conn.fetchrow(
             f'''
             INSERT INTO {CRON_TABLE}
-                (cron_id, name, thread_id, prompt, schedule, is_active, next_run_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+                (cron_id, name, thread_id, prompt, schedule, is_active, next_run_at, owner)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             ON CONFLICT (name) DO UPDATE SET
                 thread_id   = EXCLUDED.thread_id,
                 prompt      = EXCLUDED.prompt,
                 schedule    = EXCLUDED.schedule,
                 is_active   = EXCLUDED.is_active,
-                next_run_at = EXCLUDED.next_run_at
+                next_run_at = EXCLUDED.next_run_at,
+                owner       = COALESCE({CRON_TABLE}.owner, EXCLUDED.owner)
             RETURNING *
             ''',
-            cron_id, name, thread_id, prompt, schedule, is_active, next_run_at
+            cron_id, name, thread_id, prompt, schedule, is_active, next_run_at, owner
         )
 
-        # Ensure the thread used for checkpoints exists
+        # Ensure the thread used for checkpoints exists and is owned the same way
         try:
-            await create_thread(row["thread_id"])
+            await create_thread(row["thread_id"], owner=owner)
         except Exception as e:
             print(f"Warning: could not create thread for cron {row['thread_id']}: {e}")
 
@@ -619,12 +808,13 @@ async def save_cron(
         await conn.close()
 
 
-async def get_crons(active_only: bool = False) -> list:
+async def get_crons(active_only: bool = False, owner: str | None = None) -> list:
     """
-    Fetch all cron jobs.
+    Fetch cron jobs, optionally restricted to a single owning user.
 
     Args:
         active_only: When True, only active crons are returned.
+        owner: When supplied, only crons owned by this username are returned.
 
     Returns:
         list: Cron payloads ordered by creation time (newest first).
@@ -638,18 +828,29 @@ async def get_crons(active_only: bool = False) -> list:
         await ensure_crons_table(conn)
 
         query = f'SELECT * FROM {CRON_TABLE}'
+        params = []
+        clauses = []
         if active_only:
-            query += ' WHERE is_active = TRUE'
+            clauses.append('is_active = TRUE')
+        if owner is not None:
+            params.append(owner)
+            clauses.append(f'owner = ${len(params)}')
+        if clauses:
+            query += ' WHERE ' + ' AND '.join(clauses)
         query += ' ORDER BY created_at DESC'
 
-        rows = await conn.fetch(query)
+        rows = await conn.fetch(query, *params)
         return [_cron_row_to_dict(row) for row in rows]
     finally:
         await conn.close()
 
 
-async def get_cron(cron_id: str) -> dict:
-    """Fetch a single cron by cron_id (or thread_id), or None if not found."""
+async def get_cron(cron_id: str, owner: str | None = None) -> dict:
+    """Fetch a single cron by cron_id (or thread_id), or None if not found.
+
+    When `owner` is supplied, a cron belonging to someone else is treated as
+    not found.
+    """
     connection_string = os.getenv("POSTGRES_CONNECTION_STRING")
     if not connection_string:
         raise ValueError("POSTGRES_CONNECTION_STRING environment variable not set")
@@ -661,12 +862,16 @@ async def get_cron(cron_id: str) -> dict:
             f'SELECT * FROM {CRON_TABLE} WHERE cron_id = $1 OR thread_id = $1',
             cron_id
         )
-        return _cron_row_to_dict(row) if row else None
+        if row is None:
+            return None
+        if owner is not None and row["owner"] is not None and row["owner"] != owner:
+            return None
+        return _cron_row_to_dict(row)
     finally:
         await conn.close()
 
 
-async def delete_cron(cron_id: str) -> bool:
+async def delete_cron(cron_id: str, owner: str | None = None) -> bool:
     """Delete a cron and the thread it runs on.
 
     The cron's thread is created for it alone (`save_cron` creates it and cron
@@ -679,6 +884,7 @@ async def delete_cron(cron_id: str) -> bool:
 
     Args:
         cron_id: The cron's cron_id or its thread_id.
+        owner: When supplied, the cron must belong to this username.
 
     Returns:
         bool: True if a cron row was removed.
@@ -691,9 +897,13 @@ async def delete_cron(cron_id: str) -> bool:
     try:
         await ensure_crons_table(conn)
         row = await conn.fetchrow(
-            f'SELECT thread_id FROM {CRON_TABLE} WHERE cron_id = $1 OR thread_id = $1',
+            f'SELECT thread_id, owner FROM {CRON_TABLE} WHERE cron_id = $1 OR thread_id = $1',
             cron_id
         )
+        if row is not None and owner is not None and row["owner"] is not None and row["owner"] != owner:
+            return False
+        if row is None:
+            return False
         result = await conn.execute(
             f'DELETE FROM {CRON_TABLE} WHERE cron_id = $1 OR thread_id = $1',
             cron_id
@@ -718,7 +928,9 @@ async def delete_cron(cron_id: str) -> bool:
     return deleted
 
 
-async def set_cron_active(cron_id: str, is_active: bool) -> dict:
+async def set_cron_active(
+    cron_id: str, is_active: bool, owner: str | None = None
+) -> dict:
     """Enable or disable a cron and recompute next_run_at. Returns the updated cron."""
     connection_string = os.getenv("POSTGRES_CONNECTION_STRING")
     if not connection_string:
@@ -733,6 +945,8 @@ async def set_cron_active(cron_id: str, is_active: bool) -> dict:
             cron_id
         )
         if not row:
+            return None
+        if owner is not None and row["owner"] is not None and row["owner"] != owner:
             return None
 
         next_run_at = None

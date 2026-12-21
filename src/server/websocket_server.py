@@ -121,6 +121,11 @@ class LoginRequest(BaseModel):
     username: str
     password: str
 
+class RegisterRequest(BaseModel):
+    email: str
+    username: str
+    password: str
+
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
@@ -215,28 +220,47 @@ async def get_current_user(authorization: str = Header(None)) -> str:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+
+async def get_current_user_email(username: str = Depends(get_current_user)) -> str:
+    """Return the signed-in user's email, looked up from the users table."""
+    email = await get_user_email(username)
+    if not email:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User account not found",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return email
+
 # Simple user verification
-async def verify_user(username: str, password: str) -> bool:
-    """Verify username and password against database."""
+async def verify_user(username: str, password: str) -> Optional[str]:
+    """Verify username and password against database.
+
+    Returns the matching user's email when credentials are valid, otherwise
+    None. The email is what login embeds in the JWT so tools can act on behalf
+    of the signed-in user's calendar.
+    """
     connection_string = os.getenv("POSTGRES_CONNECTION_STRING")
     if not connection_string:
-        return False
+        return None
     
     conn = await asyncpg.connect(connection_string)
     try:
         row = await conn.fetchrow(
-            "SELECT password FROM users WHERE username = $1",
+            "SELECT email, password FROM users WHERE username = $1",
             username
         )
-        if row:
-            return verify_password(password, row["password"])
-        return False
+        if row and verify_password(password, row["password"]):
+            return row["email"]
+        return None
     finally:
         await conn.close()
 
 async def ensure_users_table():
     """Create the users table if it does not already exist.
     The table stores email (primary key), username, password, and an is_admin flag.
+    A case-insensitive unique index on username stops two accounts sharing a
+    name (needed because thread ownership is keyed on username).
     """
     connection_string = os.getenv("POSTGRES_CONNECTION_STRING")
     if not connection_string:
@@ -250,6 +274,10 @@ async def ensure_users_table():
                 password VARCHAR(255) NOT NULL,
                 is_admin BOOLEAN DEFAULT FALSE
             )
+        ''')
+        await conn.execute('''
+            CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower_idx
+            ON users (LOWER(username))
         ''')
     finally:
         await conn.close()
@@ -311,7 +339,17 @@ async def create_test_user():
 
 
 
-from AI_Agent.basic_agent import invoke_workflow_stream, get_threads, get_thread, create_thread
+from AI_Agent.basic_agent import (
+    invoke_workflow_stream,
+    get_threads,
+    get_thread,
+    create_thread,
+    assert_thread_owner,
+    ThreadOwnershipError,
+    ensure_threads_table,
+    get_thread_owner,
+    get_user_email,
+)
 from AI_Tools.document_processor import document_to_images
 from AI_Tools.audio_processor import audio_to_text
 from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
@@ -530,6 +568,8 @@ async def lifespan(app: FastAPI):
         from AI_Agent.basic_agent import ensure_crons_table_exists
         await ensure_crons_table_exists()
         print("✅ Crons table ensured successfully")
+        await ensure_threads_table()
+        print("✅ Threads table owned/backfilled successfully")
         
         # # Create test user with proper hashing
         # print("Creating test user...")
@@ -576,11 +616,17 @@ app.add_middleware(
 # Simple Authentication Endpoints
 @app.post("/api/auth/login")
 async def login(login_data: LoginRequest):
-    """Simple login endpoint - returns JWT token if credentials are valid."""
-    if await verify_user(login_data.username, login_data.password):
+    """Login endpoint - returns JWT token if credentials are valid.
+
+    The token carries `sub` (username, used for thread ownership) and `email`
+    (used by tools such as the calendar search).
+    """
+    email = await verify_user(login_data.username, login_data.password)
+    if email:
         access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
         access_token = create_access_token(
-            data={"sub": login_data.username}, expires_delta=access_token_expires
+            data={"sub": login_data.username, "email": email},
+            expires_delta=access_token_expires,
         )
         return {"access_token": access_token, "token_type": "bearer"}
     else:
@@ -588,6 +634,92 @@ async def login(login_data: LoginRequest):
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect username or password"
         )
+
+
+@app.post("/api/auth/register", status_code=status.HTTP_201_CREATED)
+async def register(register_data: RegisterRequest):
+    """Register a new user with email, username and password.
+
+    Returns 400 for invalid input, 409 when the username is already taken
+    (case-insensitive) or the email is already registered.
+    """
+    email = (register_data.email or "").strip()
+    username = (register_data.username or "").strip()
+    password = register_data.password or ""
+
+    if not email or "@" not in email or email.startswith("@") or email.endswith("@"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A valid email is required",
+        )
+    if not username:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Username is required",
+        )
+    if len(password) < 8:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must be at least 8 characters",
+        )
+
+    connection_string = os.getenv("POSTGRES_CONNECTION_STRING")
+    if not connection_string:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database not configured",
+        )
+
+    conn = await asyncpg.connect(connection_string)
+    try:
+        # Case-insensitive username check first so the error is clear; the
+        # unique index remains the real guard against races.
+        existing_username = await conn.fetchrow(
+            "SELECT 1 FROM users WHERE LOWER(username) = LOWER($1)",
+            username,
+        )
+        if existing_username:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Username is taken",
+            )
+        existing_email = await conn.fetchrow(
+            "SELECT 1 FROM users WHERE LOWER(email) = LOWER($1)",
+            email,
+        )
+        if existing_email:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Email is already registered",
+            )
+
+        try:
+            await conn.execute(
+                """
+                INSERT INTO users (email, username, password, is_admin)
+                VALUES ($1, $2, $3, $4)
+                """,
+                email, username, get_password_hash(password), False,
+            )
+        except asyncpg.UniqueViolationError as e:
+            # Lost a race with a concurrent registration. Both the email
+            # primary key and the username index raise UniqueViolationError,
+            # so tell them apart by the constraint name in the error.
+            detail = "Username is taken"
+            if "users_pkey" in str(e) or "email" in str(e).lower():
+                detail = "Email is already registered"
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=detail,
+            )
+        except asyncpg.PostgresError as e:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to register user: {e}",
+            )
+        return {"success": True, "username": username, "email": email}
+    finally:
+        await conn.close()
 
 @app.get("/agentAPIDoc")
 async def get_api_documentation():
@@ -602,13 +734,13 @@ async def get_api_documentation():
 @app.get("/api/threads")
 async def get_threads_endpoint(username: str = Depends(get_current_user)):
     """
-    Get all distinct thread IDs from the database (requires authentication)
+    List threads owned by the authenticated user.
     """
     try:
         print(f"Fetching threads for user: {username}")
         # Import the async version
         from AI_Agent.basic_agent import get_threads as get_threads_async
-        result = await get_threads_async()
+        result = await get_threads_async(owner=username)
         print(f"Fetched {len(result.get('threads', []))} threads")
         return result
     except Exception as e:
@@ -626,8 +758,10 @@ async def create_thread_endpoint(request: CreateThreadRequest, username: str = D
     """
     try:
         print(f"Creating thread {request.thread_id} for user: {username}")
-        await create_thread(request.thread_id, request.soul)
+        await create_thread(request.thread_id, request.soul, owner=username)
         return {"success": True, "thread_id": request.thread_id, "soul": request.soul}
+    except ThreadOwnershipError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except Exception as e:
         print(f"Error creating thread: {e}")
         return {"error": f"Failed to create thread: {str(e)}"}
@@ -678,8 +812,12 @@ async def health_check():
 @app.get("/api/thread/{thread_id}")
 async def get_thread_endpoint(thread_id: str, username: str = Depends(get_current_user)):
     """
-    Get a specific thread by thread_id, returns current state of the chat (requires authentication).
+    Get a specific thread by thread_id, returns current state of the chat.
+
+    Only the thread's owner can read it; unknown and foreign threads both 404.
     """
+    if not await assert_thread_owner(thread_id, username):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Thread not found")
     try:
         print(f"Fetching thread {thread_id} for user: {username}")
         # Call the synchronous function directly
@@ -695,13 +833,16 @@ async def get_thread_endpoint(thread_id: str, username: str = Depends(get_curren
 @app.delete("/api/thread/{thread_id}")
 async def delete_thread_endpoint(thread_id: str, username: str = Depends(get_current_user)):
     """
-    Delete a specific thread by thread_id (requires authentication)
+    Delete a specific thread by thread_id (owner only).
     """
+    if not await assert_thread_owner(thread_id, username):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Thread not found")
     try:
         print(f"Deleting thread {thread_id} for user: {username}")
         # Import the async version
         from AI_Agent.basic_agent import delete_thread as delete_thread_async
-        result = await delete_thread_async(thread_id)
+        # Owner already verified above; pass it so the delete is scoped again.
+        result = await delete_thread_async(thread_id, owner=username)
         return {"success": True, "message": f"Thread {thread_id} deleted successfully"}
     except Exception as e:
         print(f"Error in delete_thread_endpoint: {e}")
@@ -710,8 +851,10 @@ async def delete_thread_endpoint(thread_id: str, username: str = Depends(get_cur
 @app.get("/api/thread/{thread_id}/message_count")
 async def get_thread_message_count_endpoint(thread_id: str, username: str = Depends(get_current_user)):
     """
-    Get the count of messages in a specific thread by thread_id (requires authentication)
+    Get the count of messages in a specific thread by thread_id (owner only).
     """
+    if not await assert_thread_owner(thread_id, username):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Thread not found")
     try:
         print(f"Getting message count for thread {thread_id} for user: {username}")
         # Call the synchronous function directly
@@ -746,8 +889,11 @@ async def save_cron_endpoint(request: SaveCronRequest, username: str = Depends(g
             schedule=request.schedule,
             thread_id=request.thread_id,
             is_active=request.is_active,
+            owner=username,
         )
         return cron
+    except ThreadOwnershipError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except Exception as e:
@@ -769,7 +915,7 @@ async def get_crons_endpoint(active_only: bool = False, username: str = Depends(
 
     try:
         print(f"Fetching crons for user: {username} (active_only={active_only})")
-        return await get_crons_async(active_only=active_only)
+        return await get_crons_async(active_only=active_only, owner=username)
     except Exception as e:
         print(f"Error fetching crons: {e}")
         raise HTTPException(
@@ -783,7 +929,7 @@ async def get_cron_endpoint(cron_id: str, username: str = Depends(get_current_us
     from AI_Agent.basic_agent import get_cron as get_cron_async
 
     try:
-        cron = await get_cron_async(cron_id)
+        cron = await get_cron_async(cron_id, owner=username)
         if cron is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cron not found")
         return cron
@@ -810,7 +956,9 @@ async def update_cron_status_endpoint(
     from AI_Agent.basic_agent import set_cron_active as set_cron_active_async
 
     try:
-        cron = await set_cron_active_async(cron_id, request.is_active)
+        cron = await set_cron_active_async(
+            cron_id, request.is_active, owner=username
+        )
         if cron is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cron not found")
         return cron
@@ -829,7 +977,7 @@ async def delete_cron_endpoint(cron_id: str, username: str = Depends(get_current
     from AI_Agent.basic_agent import delete_cron as delete_cron_async
 
     try:
-        deleted = await delete_cron_async(cron_id)
+        deleted = await delete_cron_async(cron_id, owner=username)
         if not deleted:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cron not found")
         return {"success": True, "cron_id": cron_id}
@@ -948,6 +1096,8 @@ async def run_workflow_for_thread(
     workflow_message: str,
     workflow_document: dict = None,
     image: dict = None,
+    owner: str | None = None,
+    user_email: str | None = None,
 ) -> None:
     """
     Run the agent workflow for a thread and stream each chunk to its WebSocket.
@@ -965,8 +1115,28 @@ async def run_workflow_for_thread(
         workflow_message: The prompt to send to the agent.
         workflow_document: Optional uploaded document payload.
         image: Optional uploaded image payload.
+        owner: Username owning the thread (interactive path); cron runs pass
+            None and rely on the already-stored owner.
+        user_email: Signed-in user's email. When None (cron path) it is looked
+            up from the thread owner.
     """
     try:
+        # Resolve identity for the calendar tools. Interactive calls carry the
+        # user's email from the JWT; background cron runs fall back to the
+        # thread's owner.
+        if user_email is None:
+            effective_owner = owner
+            if effective_owner is None:
+                try:
+                    effective_owner = await get_thread_owner(workflow_thread_id)
+                except Exception as owner_err:
+                    print(f"⚠️  Could not resolve thread owner: {owner_err}")
+            if effective_owner:
+                try:
+                    user_email = await get_user_email(effective_owner)
+                except Exception as email_err:
+                    print(f"⚠️  Could not resolve user email: {email_err}")
+
         # Process document if provided. The dispatcher routes PDFs through
         # pdf_to_images and TXT/MD/DOC/DOCX/code files through text_to_images,
         # so the same call works for any supported upload.
@@ -993,7 +1163,9 @@ async def run_workflow_for_thread(
             messages = [HumanMessage(content=workflow_message)]
 
         # Stream the workflow results
-        async for chunk in invoke_workflow_stream(workflow_thread_id, messages):
+        async for chunk in invoke_workflow_stream(
+            workflow_thread_id, messages, owner=owner, user_email=user_email
+        ):
             # Extract meaningful content and convert to clean JSON
             clean_chunk = extract_meaningful_content(chunk)
             # Include thread_id in the message for client-side filtering
@@ -1041,6 +1213,7 @@ async def websocket_endpoint(websocket: WebSocket):
         if username is None:
             await websocket.close(code=4001, reason="Invalid authentication token")
             return
+        user_email: Optional[str] = payload.get("email")
         
     except JWTError:
         await websocket.close(code=4001, reason="Invalid authentication token")
@@ -1131,7 +1304,14 @@ async def websocket_endpoint(websocket: WebSocket):
             # explicitly rather than captured, so a later message cannot
             # overwrite it before the task runs.
             asyncio.create_task(
-                run_workflow_for_thread(thread_id, user_message, document, image)
+                run_workflow_for_thread(
+                    thread_id,
+                    user_message,
+                    document,
+                    image,
+                    owner=username,
+                    user_email=user_email,
+                )
             )
                 
     except WebSocketDisconnect:

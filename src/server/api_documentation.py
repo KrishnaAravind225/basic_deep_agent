@@ -12,9 +12,11 @@ API_DOCUMENTATION = {
     "authentication": {
         "description": "Most endpoints require authentication using JWT Bearer tokens",
         "flow": [
-            "1. Call POST /api/auth/login with username and password",
-            "2. Receive access_token from login response",
-            "3. Include 'Authorization: Bearer <token>' header in subsequent requests"
+            "1. (New users) Call POST /api/auth/register with email, username and password",
+            "2. Call POST /api/auth/login with username and password",
+            "3. Receive access_token from login response (contains sub=username and email)",
+            "4. Include 'Authorization: Bearer <token>' header in subsequent requests",
+            "5. Threads and crons are scoped to the authenticated user's username"
         ],
         "header_format": {
             "name": "Authorization",
@@ -36,6 +38,7 @@ API_DOCUMENTATION = {
         "endpoints_not_requiring_auth": [
             "GET /api/health",
             "POST /api/auth/login",
+            "POST /api/auth/register",
             "GET /",
             "GET /agentAPIDoc"
         ]
@@ -69,10 +72,11 @@ API_DOCUMENTATION = {
                         "GET /": "Main HTML page with WebSocket client interface",
                         "GET /agentAPIDoc": "API documentation endpoint",
                         "GET /api/health": "Health check endpoint (no auth required)",
-                        "POST /api/auth/login": "Login and get JWT token",
-                        "GET /api/threads": "Get all thread IDs (requires auth)",
-                        "GET /api/thread/{thread_id}": "Get specific thread (requires auth)",
-                        "GET /api/thread/{thread_id}/message_count": "Get message count for specific thread (requires auth)",
+                        "POST /api/auth/register": "Register a new user (email, username, password)",
+                        "GET /api/threads": "Get thread IDs owned by the authenticated user (requires auth)",
+                        "GET /api/thread/{thread_id}": "Get specific thread (owner only; 404 otherwise)",
+                        "GET /api/thread/{thread_id}/message_count": "Get message count for specific thread (owner only)",
+                        "DELETE /api/thread/{thread_id}": "Delete specific thread (owner onlyific thread (requires auth)",
                         "DELETE /api/thread/{thread_id}": "Delete specific thread (requires auth)",
                         "POST /api/crons": "Create or update a cron job (requires auth)",
                         "GET /api/crons": "List cron jobs (requires auth)",
@@ -192,6 +196,57 @@ API_DOCUMENTATION = {
                 "response": {
                     "access_token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJqb2huX2RvZSIsImV4cCI6MTY5OTk5OTk5OX0.example_signature",
                     "token_type": "bearer"
+                }
+            }
+        },
+        "POST /api/auth/register": {
+            "description": "Register a new user with email, username and password. "
+                           "Usernames are unique case-insensitively; a taken username "
+                           "returns 409 with detail 'Username is taken'.",
+            "parameters": {
+                "email": {
+                    "type": "string",
+                    "description": "User's email address (also used as the calendar ID)",
+                    "required": True
+                },
+                "username": {
+                    "type": "string",
+                    "description": "Unique login name (used for thread ownership)",
+                    "required": True
+                },
+                "password": {
+                    "type": "string",
+                    "description": "User's password (minimum 8 characters)",
+                    "required": True
+                }
+            },
+            "response": {
+                "type": "JSON",
+                "description": "Registration confirmation (201 Created)",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "success": {"type": "boolean"},
+                        "username": {"type": "string"},
+                        "email": {"type": "string"}
+                    }
+                }
+            },
+            "example": {
+                "request": {
+                    "method": "POST",
+                    "url": "http://localhost:8000/api/auth/register",
+                    "headers": {"Content-Type": "application/json"},
+                    "body": {
+                        "email": "john@example.com",
+                        "username": "john_doe",
+                        "password": "secure_password"
+                    }
+                },
+                "response": {
+                    "success": True,
+                    "username": "john_doe",
+                    "email": "john@example.com"
                 }
             }
         },
@@ -1036,6 +1091,13 @@ API_DOCUMENTATION = {
             "description": "Bad Request - Invalid input parameters",
             "example": {
                 "error": "Invalid thread_id format"
+            }
+        },
+        "409": {
+            "description": "Conflict - Username taken, email already registered, or "
+                           "resource belongs to another user",
+            "example": {
+                "detail": "Username is taken"
             }
         },
         "404": {

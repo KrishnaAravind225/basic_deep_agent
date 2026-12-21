@@ -62,6 +62,7 @@ api_resource = build_resouce_service(credentials=credentials)
 def SEARCH_CALENDAR_EVENT(
     min_datetime: str,
     max_datetime: str,
+    state: Annotated[dict, InjectedState],
     query: Optional[str] = None,
 ):
     """Search for calendar events within a datetime range.
@@ -77,11 +78,20 @@ def SEARCH_CALENDAR_EVENT(
         A list of event dictionaries found in the given datetime range.
     """
     event = CalendarSearchEvents(api_resource=api_resource)
+    # The calendar to search is the signed-in user's own email. Fall back to an
+    # explicit default (env or, last resort, the original hardcoded account) so
+    # background runs with no session identity still work.
+    user_email = state.get("user_email") if isinstance(state, dict) else None
+    calendar_email = (
+        user_email
+        or os.getenv("DEFAULT_CALENDAR_EMAIL")
+        or "aravindbk21@gmail.com"
+    )
     payload = {
         "min_datetime": min_datetime,
         "max_datetime": max_datetime,
         "calendars_info": json.dumps([
-            {"id": "aravindbk21@gmail.com", "summary": "aravindbk21@gmail.com", "timeZone": "Asia/Kolkata"}
+            {"id": calendar_email, "summary": calendar_email, "timeZone": "Asia/Kolkata"}
         ])
     }
     if query:

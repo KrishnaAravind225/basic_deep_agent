@@ -36,6 +36,9 @@ class State(AgentState):
     current_date: str
     skills_description: str
     soul: str | None
+    # Email of the signed-in user whose session this thread belongs to. Used by
+    # tools (e.g. calendar) that need the caller's identity.
+    user_email: Optional[str] = None
     # Set by the `llm_is_task_complete` node so the router can decide whether
     # to continue another loop or finish.
     is_task_complete: Optional[bool] = None

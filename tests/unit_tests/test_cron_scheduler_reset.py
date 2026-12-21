@@ -5,7 +5,7 @@ deletes the thread before invoking the runner. The workflow recreates the
 thread, and the occurrence has already been claimed by ``claim_due_crons``,
 so a failed reset must be logged and the run must still proceed.
 
-``delete_thread`` is stubbed, so these run offline.
+``clear_thread_checkpoints`` is stubbed, so these run offline.
 
 Run with::
 
@@ -77,7 +77,9 @@ class Recorder:
 
 
 def _install(monkeypatch, recorder):
-    monkeypatch.setattr(cron_scheduler, "delete_thread", recorder.delete)
+    monkeypatch.setattr(
+        cron_scheduler, "clear_thread_checkpoints", recorder.delete
+    )
     return CronScheduler(recorder.runner, poll_interval=1, max_concurrent=1)
 
 

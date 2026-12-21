@@ -18,7 +18,7 @@ from typing import Awaitable, Callable, Optional
 
 from AI_Agent.basic_agent import (
     claim_due_crons,
-    delete_thread,
+    clear_thread_checkpoints,
     recompute_cron_next_runs,
 )
 
@@ -130,13 +130,15 @@ class CronScheduler:
     async def _reset_thread(self, thread_id: str, name: str) -> None:
         """Clear the cron's thread so the run starts from an empty history.
 
+        Only the checkpoint state is cleared; the `threads` row is kept so the
+        owner/soul metadata survives every occurrence.
+
         Best effort: the occurrence has already been claimed, so a failure here
-        must not stop the run. `invoke_workflow_stream` recreates the thread
-        row, so the run works even when the delete did not happen.
+        must not stop the run.
         """
         try:
             print(f"🧹 Resetting thread {thread_id} for cron {name!r}")
-            await delete_thread(thread_id)
+            await clear_thread_checkpoints(thread_id)
             print(f"🧹 Thread {thread_id} reset for cron {name!r}")
         except asyncio.CancelledError:
             raise
