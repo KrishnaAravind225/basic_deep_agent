@@ -1,10 +1,11 @@
 import asyncio
+import functools
 import json
 import sys
 from typing import Any, Optional
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Depends, HTTPException, status, Header
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, Depends, HTTPException, status, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from jose import JWTError, jwt
@@ -93,6 +94,8 @@ try:
 except ImportError:
     from cron_scheduler import CronScheduler  # type: ignore[import-not-found,no-redef]
 
+from AI_Inturrup import HumanInterrupt, HumanResponse
+
 # Load environment variables
 load_dotenv()
 
@@ -143,6 +146,23 @@ class SaveCronRequest(BaseModel):
 
 class UpdateCronStatusRequest(BaseModel):
     is_active: bool
+
+class PendingInterrupt(BaseModel):
+    """One pending interrupt with its HumanInterrupt payload."""
+    id: str
+    value: HumanInterrupt
+    response_schema: Optional[dict] = None
+
+class ThreadInterruptsResponse(BaseModel):
+    """Response for GET /api/thread/{thread_id}/interrupts."""
+    thread_id: str
+    has_pending_interrupt: bool
+    interrupts: list[PendingInterrupt]
+    next: list[str]
+
+class ResumeThreadRequest(BaseModel):
+    """Resume payload for a paused thread (becomes the interrupt() return value)."""
+    resume: HumanResponse
 
 # Password utilities
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -341,6 +361,7 @@ async def create_test_user():
 
 from AI_Agent.basic_agent import (
     invoke_workflow_stream,
+    resume_workflow_stream,
     get_threads,
     get_thread,
     create_thread,
@@ -349,10 +370,14 @@ from AI_Agent.basic_agent import (
     ensure_threads_table,
     get_thread_owner,
     get_user_email,
+    create_workflow,
 )
 from AI_Tools.document_processor import document_to_images
 from AI_Tools.audio_processor import audio_to_text
 from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
 
 # WebSocket connection cache: thread_id -> WebSocket
 # This allows background tasks to send messages to the latest active connection for a thread
@@ -521,8 +546,18 @@ def extract_meaningful_content(chunk: dict) -> dict:
     """
     try:
         result = {}
-        
+
+        # A paused run emits {"__interrupt__": (Interrupt, ...)}. Interrupt
+        # objects are dataclasses that JSON encoders cannot serialize, so they
+        # are converted to plain dicts here before the chunk is sent.
+        if "__interrupt__" in chunk:
+            result["__interrupt__"] = [
+                _serialize_interrupt(i) for i in (chunk["__interrupt__"] or ())
+            ]
+
         for node_name, node_data in chunk.items():
+            if node_name == "__interrupt__":
+                continue
             if not isinstance(node_data, dict):
                 result[node_name] = node_data
                 continue
@@ -556,7 +591,13 @@ def extract_meaningful_content(chunk: dict) -> dict:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Lifespan context manager for FastAPI startup and shutdown events."""
+    """Lifespan context manager for FastAPI startup and shutdown events.
+
+    Owns the Postgres connection pool, the shared checkpointer and the single
+    checkpointer-bound agent graph for the app's lifetime. Exiting the stack on
+    shutdown closes the pool.
+    """
+    stack = AsyncExitStack()
     # Startup logic
     try:
         print("🚀 Starting up AI Agent WebSocket Server...")
@@ -571,19 +612,49 @@ async def lifespan(app: FastAPI):
         await ensure_threads_table()
         print("✅ Threads table owned/backfilled successfully")
         
-        # # Create test user with proper hashing
-        # print("Creating test user...")
-        # await create_test_user()
-        # print("✅ Test user created successfully")
-        
         # If other tables need creation, they can be added here.
         print("✅ Database initialization completed")
+
+        # Build ONE checkpointer-bound graph for the app lifetime. Tool
+        # discovery, schema setup and compilation happen once here; every
+        # interactive message and cron run reuses this graph. Phase 3/4
+        # (aget_state / Command(resume)) read it from app.state.
+        #
+        # The checkpointer borrows its connection from a pool instead of
+        # holding one psycopg connection for the app lifetime. The pool also
+        # caps concurrent Postgres connections (cron runs + interactive turns).
+        connection_string = os.getenv("POSTGRES_CONNECTION_STRING")
+        pool_max_size = int(os.getenv("AGENT_PG_POOL_MAX_SIZE", "10"))
+        pg_pool = await stack.enter_async_context(
+            AsyncConnectionPool(
+                conninfo=connection_string,
+                min_size=1,
+                max_size=pool_max_size,
+                kwargs={
+                    "autocommit": True,
+                    "prepare_threshold": 0,
+                    "row_factory": dict_row,
+                },
+                open=False,
+            )
+        )
+        await pg_pool.wait()
+        checkpointer = AsyncPostgresSaver(pg_pool)
+        await checkpointer.setup()
+        agent_graph = await create_workflow(checkpointer=checkpointer)
+        app.state.pg_pool = pg_pool
+        app.state.checkpointer = checkpointer
+        app.state.agent_graph = agent_graph
+        print(f"✅ Agent graph built with pooled checkpointer (max {pool_max_size} connections)")
 
         # Start the cron scheduler. It reconciles `next_run_at` on startup
         # (skipping runs missed while the server was down) and then polls the
         # crons table, delivering each prompt to its thread exactly like a
-        # user message would.
-        scheduler = CronScheduler(run_workflow_for_thread)
+        # user message would. Bound to the shared graph so cron runs use the
+        # same checkpointer-bound graph as interactive turns.
+        scheduler = CronScheduler(
+            functools.partial(run_workflow_for_thread, graph=agent_graph)
+        )
         await scheduler.start()
         app.state.cron_scheduler = scheduler
 
@@ -596,10 +667,11 @@ async def lifespan(app: FastAPI):
         import sys
         sys.exit(1)
     finally:
-        # Shutdown logic
+        # Shutdown logic: stop the scheduler before closing the checkpointer.
         scheduler = getattr(app.state, "cron_scheduler", None)
         if scheduler is not None:
             await scheduler.stop()
+        await stack.aclose()
         print("🛑 Shutting down AI Agent WebSocket Server...")
 
 app = FastAPI(title="AI Agent WebSocket Server", lifespan=lifespan)
@@ -867,6 +939,116 @@ async def get_thread_message_count_endpoint(thread_id: str, username: str = Depe
         print(f"Error in get_thread_message_count_endpoint: {e}")
         return {"error": f"Failed to get message count: {str(e)}"}
 
+
+def _serialize_interrupt(interrupt) -> dict:
+    """Convert a LangGraph Interrupt into a JSON-serializable dict."""
+    data = {
+        "id": getattr(interrupt, "id", None),
+        "value": getattr(interrupt, "value", None),
+    }
+    response_schema = getattr(interrupt, "response_schema", None)
+    if isinstance(response_schema, dict):
+        data["response_schema"] = response_schema
+    return data
+
+
+@app.get("/api/thread/{thread_id}/interrupts", response_model=ThreadInterruptsResponse)
+async def get_thread_interrupts_endpoint(
+    thread_id: str,
+    request: Request,
+    username: str = Depends(get_current_user),
+):
+    """Detect pending human-in-the-loop interrupts for a thread (owner only).
+
+    Reads the thread's latest checkpoint through the shared checkpointer-bound
+    graph and reports any interrupts waiting for a human response.
+    """
+    if not await assert_thread_owner(thread_id, username):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Thread not found")
+
+    graph = getattr(request.app.state, "agent_graph", None)
+    if graph is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Agent graph is not initialized",
+        )
+
+    try:
+        print(f"Fetching interrupts for thread {thread_id} for user: {username}")
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = await graph.aget_state(config)
+        interrupts = [
+            _serialize_interrupt(i) for i in (snapshot.interrupts or ())
+        ]
+        return ThreadInterruptsResponse(
+            thread_id=thread_id,
+            has_pending_interrupt=bool(interrupts),
+            interrupts=interrupts,
+            next=list(snapshot.next or ()),
+        )
+    except Exception as e:
+        print(f"Error getting interrupts for thread {thread_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to fetch interrupts: {str(e)}",
+        )
+
+
+@app.post("/api/thread/{thread_id}/resume")
+async def resume_thread_endpoint(
+    thread_id: str,
+    request: Request,
+    body: ResumeThreadRequest,
+    username: str = Depends(get_current_user),
+):
+    """Resume a paused (interrupted) thread with a human response (owner only).
+
+    The ``resume`` field becomes the value returned by the ``interrupt()`` call
+    that paused the thread. The run continues in the background and streams
+    its chunks to the thread's WebSocket (same format as a normal message).
+    """
+    if not await assert_thread_owner(thread_id, username):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Thread not found")
+
+    graph = getattr(request.app.state, "agent_graph", None)
+    if graph is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Agent graph is not initialized",
+        )
+
+    try:
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = await graph.aget_state(config)
+        if not snapshot.interrupts:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Thread has no pending interrupt to resume",
+            )
+
+        print(f"Resuming thread {thread_id} for user: {username}")
+        asyncio.create_task(
+            run_resume_for_thread(
+                thread_id,
+                body.resume,
+                owner=username,
+                graph=graph,
+            )
+        )
+        return {
+            "success": True,
+            "thread_id": thread_id,
+            "message": f"Thread {thread_id} resumed",
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"Error resuming thread {thread_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to resume thread: {str(e)}",
+        )
+
 # ---------------------------------------------------------------------------
 # Cron endpoints (backed by the `crons` table)
 # ---------------------------------------------------------------------------
@@ -1098,6 +1280,7 @@ async def run_workflow_for_thread(
     image: dict = None,
     owner: str | None = None,
     user_email: str | None = None,
+    graph=None,
 ) -> None:
     """
     Run the agent workflow for a thread and stream each chunk to its WebSocket.
@@ -1119,6 +1302,9 @@ async def run_workflow_for_thread(
             None and rely on the already-stored owner.
         user_email: Signed-in user's email. When None (cron path) it is looked
             up from the thread owner.
+        graph: Optional shared checkpointer-bound graph
+            (``app.state.agent_graph``). When None, invoke_workflow_stream
+            builds its own per-call graph/checkpointer.
     """
     try:
         # Resolve identity for the calendar tools. Interactive calls carry the
@@ -1164,25 +1350,13 @@ async def run_workflow_for_thread(
 
         # Stream the workflow results
         async for chunk in invoke_workflow_stream(
-            workflow_thread_id, messages, owner=owner, user_email=user_email
+            workflow_thread_id,
+            messages,
+            owner=owner,
+            user_email=user_email,
+            graph=graph,
         ):
-            # Extract meaningful content and convert to clean JSON
-            clean_chunk = extract_meaningful_content(chunk)
-            # Include thread_id in the message for client-side filtering
-            message_with_thread = {
-                'thread_id': workflow_thread_id,
-                'data': clean_chunk
-            }
-            try:
-                # Get the LATEST websocket from cache (handles reconnect scenarios)
-                latest_ws = await get_websocket(workflow_thread_id)
-                if latest_ws:
-                    await latest_ws.send_text(load.dumps(message_with_thread))
-                else:
-                    print(f"⚠️  No active WebSocket for thread {workflow_thread_id}, message not sent")
-            except Exception as send_error:
-                # WebSocket disconnected, but workflow continues
-                print(f"⚠️  Could not send to WebSocket (connection may be closed): {send_error}")
+            await send_workflow_chunk(workflow_thread_id, chunk)
 
     except Exception:
         import traceback
@@ -1191,6 +1365,58 @@ async def run_workflow_for_thread(
             latest_ws = await get_websocket(workflow_thread_id)
             if latest_ws:
                 await latest_ws.send_text(f"Error running workflow: {traceback.format_exc()}")
+        except Exception:
+            # WebSocket already closed
+            pass
+
+
+async def send_workflow_chunk(thread_id: str, chunk: dict) -> None:
+    """Clean one workflow chunk and send it to the thread's active WebSocket.
+
+    Shared by normal turns and resumed runs so both use the same delivery
+    format: ``{"thread_id": ..., "data": ...}``.
+    """
+    try:
+        clean_chunk = extract_meaningful_content(chunk)
+        message_with_thread = {
+            'thread_id': thread_id,
+            'data': clean_chunk
+        }
+        # Get the LATEST websocket from cache (handles reconnect scenarios)
+        latest_ws = await get_websocket(thread_id)
+        if latest_ws:
+            await latest_ws.send_text(load.dumps(message_with_thread))
+        else:
+            print(f"⚠️  No active WebSocket for thread {thread_id}, message not sent")
+    except Exception as send_error:
+        # WebSocket disconnected, but workflow continues
+        print(f"⚠️  Could not send to WebSocket (connection may be closed): {send_error}")
+
+
+async def run_resume_for_thread(
+    workflow_thread_id: str,
+    resume_value: Any,
+    owner: str | None = None,
+    graph=None,
+) -> None:
+    """Resume a paused thread and stream each chunk to its WebSocket."""
+    try:
+        async for chunk in resume_workflow_stream(
+            workflow_thread_id,
+            resume_value,
+            owner=owner,
+            graph=graph,
+        ):
+            await send_workflow_chunk(workflow_thread_id, chunk)
+    except ThreadOwnershipError as e:
+        print(f"Thread ownership rejected on resume: {e}")
+    except Exception:
+        import traceback
+        print(f"❌ Error in background resume execution: {traceback.format_exc()}")
+        try:
+            latest_ws = await get_websocket(workflow_thread_id)
+            if latest_ws:
+                await latest_ws.send_text(f"Error resuming workflow: {traceback.format_exc()}")
         except Exception:
             # WebSocket already closed
             pass
@@ -1311,6 +1537,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     image,
                     owner=username,
                     user_email=user_email,
+                    graph=websocket.app.state.agent_graph,
                 )
             )
                 

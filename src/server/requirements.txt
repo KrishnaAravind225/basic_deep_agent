@@ -19,6 +19,7 @@ tavily-python
 langchain_mcp_adapters
 langmem
 langgraph-checkpoint-postgres
+psycopg-pool
 langchain-google-community[calendar]
 python-jose[cryptography]
 passlib[bcrypt]

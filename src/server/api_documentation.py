@@ -27,6 +27,8 @@ API_DOCUMENTATION = {
             "GET /api/threads",
             "GET /api/thread/{thread_id}",
             "GET /api/thread/{thread_id}/message_count",
+            "GET /api/thread/{thread_id}/interrupts",
+            "POST /api/thread/{thread_id}/resume",
             "DELETE /api/thread/{thread_id}",
             "POST /api/crons",
             "GET /api/crons",
@@ -76,8 +78,9 @@ API_DOCUMENTATION = {
                         "GET /api/threads": "Get thread IDs owned by the authenticated user (requires auth)",
                         "GET /api/thread/{thread_id}": "Get specific thread (owner only; 404 otherwise)",
                         "GET /api/thread/{thread_id}/message_count": "Get message count for specific thread (owner only)",
-                        "DELETE /api/thread/{thread_id}": "Delete specific thread (owner onlyific thread (requires auth)",
-                        "DELETE /api/thread/{thread_id}": "Delete specific thread (requires auth)",
+                        "GET /api/thread/{thread_id}/interrupts": "List pending interrupts for a thread (owner only)",
+                        "POST /api/thread/{thread_id}/resume": "Resume an interrupted thread with a human response (owner only)",
+                        "DELETE /api/thread/{thread_id}": "Delete specific thread (owner only)",
                         "POST /api/crons": "Create or update a cron job (requires auth)",
                         "GET /api/crons": "List cron jobs (requires auth)",
                         "GET /api/crons/{cron_id}": "Get one cron job (requires auth)",
@@ -452,6 +455,294 @@ API_DOCUMENTATION = {
                     "thread_id": "thread_abc123_1640995200000",
                     "message_count": 5
                 }
+            }
+        },
+        "GET /api/thread/{thread_id}/interrupts": {
+            "description": "Detect pending human-in-the-loop interrupts for a thread (owner only). "
+                           "Reads the thread's latest checkpoint through the shared "
+                           "checkpointer-bound graph and reports any interrupts waiting for a "
+                           "human response. Each `value` is a `HumanInterrupt` payload "
+                           "(action_request, config, description). A thread with no pending "
+                           "interrupt returns `has_pending_interrupt: false` and an empty "
+                           "`interrupts` array.",
+            "parameters": {
+                "thread_id": {
+                    "type": "string",
+                    "description": "Unique identifier for the thread",
+                    "required": True
+                }
+            },
+            "headers": {
+                "Authorization": {
+                    "type": "string",
+                    "description": "JWT Bearer token in format 'Bearer <token>'",
+                    "required": True,
+                    "example": "Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJqb2huX2RvZSIsImV4cCI6MTY5OTk5OTk5OX0.example_signature"
+                }
+            },
+            "response": {
+                "type": "JSON",
+                "description": "Pending interrupts for the thread (ThreadInterruptsResponse)",
+                "schema": {
+                    "type": "object",
+                    "required": ["thread_id", "has_pending_interrupt", "interrupts", "next"],
+                    "properties": {
+                        "thread_id": {
+                            "type": "string",
+                            "example": "thread_abc123_1640995200000"
+                        },
+                        "has_pending_interrupt": {
+                            "type": "boolean",
+                            "description": "True when at least one interrupt is waiting for a human response"
+                        },
+                        "interrupts": {
+                            "type": "array",
+                            "description": "Pending interrupts (PendingInterrupt objects)",
+                            "items": {
+                                "type": "object",
+                                "required": ["id", "value"],
+                                
+                                    "id": {"type": "string"},"properties": {
+                                    "value": {
+                                        "type": "object",
+                                        "description": "HumanInterrupt payload",
+                                        "required": ["action_request", "config", "description"],
+                                        "properties": {
+                                            "action_request": {
+                                                "type": "object",
+                                                "required": ["action", "args"],
+                                                "properties": {
+                                                    "action": {"type": "string"},
+                                                    "args": {"type": "object"}
+                                                }
+                                            },
+                                            "config": {
+                                                "type": "object",
+                                                "required": [
+                                                    "allow_ignore", "allow_respond",
+                                                    "allow_edit", "allow_accept"
+                                                ],
+                                                "properties": {
+                                                    "allow_ignore": {"type": "boolean"},
+                                                    "allow_respond": {"type": "boolean"},
+                                                    "allow_edit": {"type": "boolean"},
+                                                    "allow_accept": {"type": "boolean"}
+                                                }
+                                            },
+                                            "description": {"type": "string", "nullable": True}
+                                        }
+                                    },
+                                    "response_schema": {
+                                        "type": "object",
+                                        "nullable": True,
+                                        "description": "Optional JSON schema for the expected resume value"
+                                    }
+                                }
+                            }
+                        },
+                        "next": {
+                            "type": "array",
+                            "description": "Nodes LangGraph will run when the thread resumes",
+                            "items": {"type": "string"}
+                        }
+                    }
+                }
+            },
+            "example": {
+                "request": {
+                    "method": "GET",
+                    "url": "http://localhost:8000/api/thread/thread_abc123_1640995200000/interrupts",
+                    "headers": {
+                        "Authorization": "Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJqb2huX2RvZSIsImV4cCI6MTY5OTk5OTk5OX0.example_signature"
+                    }
+                },
+                "response_pending": {
+                    "thread_id": "thread_abc123_1640995200000",
+                    "has_pending_interrupt": True,
+                    "interrupts": [
+                        {
+                            "id": "a7c3d8e1f0b24c9d",
+                            "value": {
+                                "action_request": {
+                                    "action": "create_calendar_event",
+                                    "args": {
+                                        "summary": "Team sync",
+                                        "start_time": "2026-12-26T10:00:00",
+                                        "end_time": "2026-12-26T10:30:00"
+                                    }
+                                },
+                                "config": {
+                                    "allow_ignore": True,
+                                    "allow_respond": False,
+                                    "allow_edit": True,
+                                    "allow_accept": True
+                                },
+                                "description": "Approve creating the calendar event 'Team sync' on 2026-12-26 at 10:00."
+                            }
+                        }
+                    ],
+                    "next": ["approval_node"]
+                },
+                "response_no_pending": {
+                    "thread_id": "thread_abc123_1640995200000",
+                    "has_pending_interrupt": False,
+                    "interrupts": [],
+                    "next": []
+                }
+            },
+            "errors": {
+                "404": "Thread not found or belongs to another user",
+                "503": "Agent graph is not initialized"
+            }
+        },
+        "POST /api/thread/{thread_id}/resume": {
+            "description": "Resume a paused (interrupted) thread with a human response (owner only). "
+                           "The `resume` value must match the `HumanResponse` schema and becomes "
+                           "the return value of the `interrupt()` call that paused the thread. "
+                           "The run continues in the background and streams its chunks to the "
+                           "thread's WebSocket (same format as a normal message). Returns 409 when "
+                           "the thread has no pending interrupt.",
+            "parameters": {
+                "thread_id": {
+                    "type": "string",
+                    "description": "Unique identifier for the thread",
+                    "required": True
+                }
+            },
+            "request_body": {
+                "type": "object",
+                "required": ["resume"],
+                "properties": {
+                    "resume": {
+                        "type": "object",
+                        "description": "HumanResponse: {type, args}. type is one of "
+                                       "'accept' | 'edit' | 'response' | 'ignore'.",
+                        "required": ["type", "args"],
+                        "properties": {
+                            "type": {
+                                "type": "string",
+                                "enum": ["accept", "ignore", "response", "edit"],
+                                "description": "accept = approve the action as-is; edit = approve "
+                                               "with modified args; response = free-text reply; "
+                                               "ignore = reject/skip"
+                            },
+                            "args": {
+                                "description": "For 'accept' and 'edit': an ActionRequest "
+                                               "{action, args} (edited args for 'edit'). "
+                                               "For 'response': a string. For 'ignore': null.",
+                                "oneOf": [
+                                    {"type": "null"},
+                                    {"type": "string"},
+                                    {
+                                        "type": "object",
+                                        "required": ["action", "args"],
+                                        "properties": {
+                                            "action": {"type": "string"},
+                                            "args": {"type": "object"}
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            },
+            "headers": {
+                "Authorization": {
+                    "type": "string",
+                    "description": "JWT Bearer token in format 'Bearer <token>'",
+                    "required": True,
+                    "example": "Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJqb2huX2RvZSIsImV4cCI6MTY5OTk5OTk5OX0.example_signature"
+                }
+            },
+            "response": {
+                "type": "JSON",
+                "description": "Resume accepted; chunks stream on the WebSocket",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "success": {"type": "boolean"},
+                        "thread_id": {"type": "string"},
+                        "message": {"type": "string"}
+                    }
+                }
+            },
+            "example": {
+                "request": {
+                    "method": "POST",
+                    "url": "http://localhost:8000/api/thread/thread_abc123_1640995200000/resume",
+                    "headers": {
+                        "Content-Type": "application/json",
+                        "Authorization": "Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJqb2huX2RvZSIsImV4cCI6MTY5OTk5OTk5OX0.example_signature"
+                    },
+                    "body": {
+                        "resume": {
+                            "type": "accept",
+                            "args": {
+                                "action": "create_calendar_event",
+                                "args": {
+                                    "summary": "Team sync",
+                                    "start_time": "2026-12-26T10:00:00",
+                                    "end_time": "2026-12-26T10:30:00"
+                                }
+                            }
+                        }
+                    }
+                },
+                "response": {
+                    "success": True,
+                    "thread_id": "thread_abc123_1640995200000",
+                    "message": "Thread thread_abc123_1640995200000 resumed"
+                },
+                "variants": {
+                    "edit": {
+                        "resume": {
+                            "type": "edit",
+                            "args": {
+                                "action": "create_calendar_event",
+                                "args": {
+                                    "summary": "Team sync (moved)",
+                                    "start_time": "2026-12-26T11:00:00",
+                                    "end_time": "2026-12-26T11:30:00"
+                                }
+                            }
+                        }
+                    },
+                    "response": {
+                        "resume": {
+                            "type": "response",
+                            "args": "Please create it for tomorrow instead."
+                        }
+                    },
+                    "ignore": {
+                        "resume": {
+                            "type": "ignore",
+                            "args": None
+                        }
+                    }
+                },
+                "websocket_chunks": [
+                    {
+                        "thread_id": "thread_abc123_1640995200000",
+                        "data": {
+                            "approval_node": {
+                                "ai_messages": [
+                                    {
+                                        "content": "Created the event 'Team sync'.",
+                                        "type": "ai",
+                                        "id": "msg_201"
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                ]
+            },
+            "errors": {
+                "404": "Thread not found or belongs to another user",
+                "409": "Thread has no pending interrupt to resume",
+                "422": "resume payload does not match the HumanResponse schema",
+                "503": "Agent graph is not initialized"
             }
         },
         "POST /api/crons": {
@@ -1094,22 +1385,42 @@ API_DOCUMENTATION = {
             }
         },
         "409": {
-            "description": "Conflict - Username taken, email already registered, or "
-                           "resource belongs to another user",
+            "description": "Conflict - Username taken, email already registered, "
+                           "resource belongs to another user, or a resume was attempted "
+                           "with no pending interrupt",
             "example": {
-                "detail": "Username is taken"
+                "detail": "Thread has no pending interrupt to resume"
             }
         },
         "404": {
             "description": "Not Found - Resource does not exist",
             "example": {
-                "error": "Thread not found"
+                "detail": "Thread not found"
+            }
+        },
+        "422": {
+            "description": "Unprocessable Entity - request body failed validation "
+                           "(e.g. resume does not match the HumanResponse schema)",
+            "example": {
+                "detail": [
+                    {
+                        "loc": ["body", "resume", "type"],
+                        "msg": "Input should be 'accept', 'ignore', 'response' or 'edit'",
+                        "type": "literal_error"
+                    }
+                ]
+            }
+        },
+        "503": {
+            "description": "Service Unavailable - the agent graph is not initialized",
+            "example": {
+                "detail": "Agent graph is not initialized"
             }
         },
         "500": {
             "description": "Internal Server Error",
             "example": {
-                "error": "Database connection failed"
+                "detail": "Database connection failed"
             }
         }
     }

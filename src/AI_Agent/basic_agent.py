@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import sys
+from contextlib import AsyncExitStack
 
 from croniter import croniter
 from langgraph.graph import START, StateGraph
@@ -24,7 +25,7 @@ from langgraph.checkpoint.postgres import PostgresSaver
 import os
 from dotenv import load_dotenv
 import asyncpg
-from langgraph.types import RetryPolicy
+from langgraph.types import Command, RetryPolicy
 from datetime import datetime, timezone
 
 load_dotenv()
@@ -208,50 +209,19 @@ async def async_tool_wrapper(request, handler):
     return _guard_tool_output(await handler(request))
 
 
-def create_research_brief_workflow():
-    # Create the workflow graph
-    workflow = StateGraph(state_schema=State)
-    all_tools = MyTools().getToolsSync()
-
-    # Add nodes
-    workflow.add_node("llm_with_tools", llm_with_tools,retry_policy=RetryPolicy(max_attempts=3))
-    workflow.add_node(
-        "tool_node",
-        ToolNode(all_tools, handle_tool_errors=_tool_error_message, wrap_tool_call=tool_wrapper),
-        retry_policy=RetryPolicy(max_attempts=3),
-    )
-    workflow.add_node("llm_is_task_complete", llm_is_task_complete)
-    workflow.add_node("seed_todos", seed_standing_todos)
-
-    # Add edges
-    # Seeding runs once per human turn, so the standing todos are not reset
-    # again on each tool round.
-    workflow.add_edge(START, "seed_todos")
-    workflow.add_edge("seed_todos", "llm_with_tools")
-    workflow.add_conditional_edges("llm_with_tools", is_tool_required)
-    workflow.add_edge("tool_node", "llm_with_tools")
-    workflow.add_conditional_edges("llm_is_task_complete", route_after_completion_check)
-    
-    graph = workflow.compile()
-    
-    return graph
-
-async def invoke_workflow_stream(
-    thread_id, message, owner: str | None = None, user_email: str | None = None
-):
-    """
-    Async generator that yields chunks from the workflow
+async def create_workflow(checkpointer=None):
+    """Create the workflow graph for the agent.
 
     Args:
-        thread_id: Conversation thread to run on.
-        message: Initial messages for this turn.
-        owner: Username owning the thread. Claims an unowned thread row on first
-            use; a different existing owner is rejected inside `create_thread`.
-        user_email: Signed-in user's email, forwarded to tools (calendar).
+        checkpointer: Optional LangGraph checkpointer to compile with. When
+            omitted the graph runs without persistence.
+
+    Returns:
+        The compiled LangGraph workflow graph.
     """
-    # Create the workflow graph
-    workflow = StateGraph(state_schema=State)
     all_tools = await MyTools().getAllTools()
+
+    workflow = StateGraph(state_schema=State)
     # Add nodes
     workflow.add_node("llm_with_tools", llm_with_tools,retry_policy=RetryPolicy(max_attempts=3))
     workflow.add_node(
@@ -269,16 +239,44 @@ async def invoke_workflow_stream(
     workflow.add_edge("tool_node", "llm_with_tools")
     workflow.add_conditional_edges("llm_is_task_complete", route_after_completion_check)
 
-    connection_string = os.getenv("POSTGRES_CONNECTION_STRING")
-    
-    async with AsyncPostgresSaver.from_conn_string(connection_string) as checkpointer:  
-        
-        try:
-            await checkpointer.setup()
-        except Exception as e:
-            print(f"Error setting up checkpointer: {e}")
-            return
-        
+    return workflow.compile(checkpointer=checkpointer)
+
+async def invoke_workflow_stream(
+    thread_id,
+    message,
+    owner: str | None = None,
+    user_email: str | None = None,
+    graph=None,
+):
+    """
+    Async generator that yields chunks from the workflow
+
+    Args:
+        thread_id: Conversation thread to run on.
+        message: Initial messages for this turn.
+        owner: Username owning the thread. Claims an unowned thread row on first
+            use; a different existing owner is rejected inside `create_thread`.
+        user_email: Signed-in user's email, forwarded to tools (calendar).
+        graph: Optional pre-compiled (checkpointer-bound) graph to reuse, e.g.
+            the server's shared ``app.state.agent_graph``. When omitted a
+            per-call checkpointer + graph is created and closed when the
+            stream ends.
+    """
+    stack = AsyncExitStack() if graph is None else None
+    checkpointer = None
+    try:
+        if graph is None:
+            connection_string = os.getenv("POSTGRES_CONNECTION_STRING")
+            checkpointer = await stack.enter_async_context(
+                AsyncPostgresSaver.from_conn_string(connection_string)
+            )
+
+            try:
+                await checkpointer.setup()
+            except Exception as e:
+                print(f"Error setting up checkpointer: {e}")
+                return
+
         try:
             await create_thread(thread_id, owner=owner)
         except ThreadOwnershipError as e:
@@ -287,41 +285,80 @@ async def invoke_workflow_stream(
         except Exception as e:
             print(f"Error creating thread: {e}")
             # Checkpointer might have done its job, so clean it up
-            await asyncio.to_thread(checkpointer.delete_thread, thread_id)
+            if checkpointer is not None:
+                await asyncio.to_thread(checkpointer.delete_thread, thread_id)
             return
-        
-    
-        graph = workflow.compile(checkpointer=checkpointer)
+
+        if graph is None:
+            graph = await create_workflow(checkpointer=checkpointer)
         skills = await get_skills_description()
         soul = await get_thread_soul(thread_id)
-        
-        
+
         config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 10000}
-        
+
         async for chunk in graph.astream({"messages": message,"current_date": get_current_date(), "skills_description": skills, "soul": soul, "user_email": user_email},stream_mode="updates", config=config ):
             yield chunk
+    finally:
+        if stack is not None:
+            await stack.aclose()
 
 
-async def invoke_workflow(prompt: str, thread_id: str = "default", user_email: str | None = None):
+async def resume_workflow_stream(
+    thread_id,
+    resume_value,
+    owner: str | None = None,
+    graph=None,
+):
+    """Resume a paused (interrupted) thread with a human response.
+
+    Sends ``Command(resume=resume_value)`` to the same checkpointer-bound graph
+    the thread ran on; LangGraph reloads the saved conversation state and
+    re-executes the interrupted node. Initial inputs (messages, current_date,
+    skills, soul, user_email) are NOT re-sent: they already live in the
+    checkpoint.
+
+    Args:
+        thread_id: Thread that is paused at a pending interrupt.
+        resume_value: The value the ``interrupt()`` call should return, e.g. a
+            ``HumanResponse`` dict ({"type": "accept"|"edit"|"response"|"ignore",
+            "args": ...}).
+        owner: Optional username; when supplied the thread must belong to it.
+        graph: Optional pre-compiled checkpointer-bound graph (the server's
+            shared ``app.state.agent_graph``). When omitted a per-call
+            checkpointer + graph is created and closed when the stream ends.
     """
-    Invoke the workflow with a prompt and return the full output.
-    """
-    graph = create_research_brief_workflow()
-    config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 10000}
-    
-    skills = await get_skills_description()
-    soul = await get_thread_soul(thread_id)
-   
-    output = graph.invoke(
-       {"messages": prompt,"current_date": get_current_date(), "skills_description": skills, "soul": soul, "user_email": user_email},
-        config=config
-    )
-    if output and 'messages' in output:
-        agent_response = output['messages'][-1].content if output['messages'] else "No response"
-        return agent_response
-    return "No output from workflow"
+    stack = AsyncExitStack() if graph is None else None
+    checkpointer = None
+    try:
+        if owner is not None and not await assert_thread_owner(thread_id, owner):
+            raise ThreadOwnershipError(
+                f"Thread {thread_id} is not owned by {owner}"
+            )
 
-            
+        if graph is None:
+            connection_string = os.getenv("POSTGRES_CONNECTION_STRING")
+            checkpointer = await stack.enter_async_context(
+                AsyncPostgresSaver.from_conn_string(connection_string)
+            )
+            try:
+                await checkpointer.setup()
+            except Exception as e:
+                print(f"Error setting up checkpointer: {e}")
+                return
+            graph = await create_workflow(checkpointer=checkpointer)
+
+        config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 10000}
+
+        async for chunk in graph.astream(
+            Command(resume=resume_value),
+            config=config,
+            stream_mode="updates",
+        ):
+            yield chunk
+    finally:
+        if stack is not None:
+            await stack.aclose()
+
 def get_current_date() -> str:
     """Get current date"""
     return datetime.now().strftime("%a %b %d, %Y")
@@ -1119,12 +1156,8 @@ def get_thread(thread_id):
             
     except Exception as e:
         print(f"Error in get_thread: {e}")
-    
-    
-        
 
-
-graph = create_research_brief_workflow()
+graph = asyncio.run(create_workflow())
 
 if __name__ == "__main__":
     # Example usage
